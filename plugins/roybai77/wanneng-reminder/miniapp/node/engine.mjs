@@ -979,6 +979,52 @@ export function isInstanceDue(inst, now, catchupDays = 0) {
   return false;
 }
 
+// 批次 C37：补发（catch-up）判定 —— 跨天补发窗口 / 创建时该点已过 / 当天过点 ≥60 分钟
+// 调度抖动（晚点但未满 CATCHUP_LATE_MINUTES 且非创建时已过）不算补发
+export const CATCHUP_LATE_MINUTES = 60;
+
+export function catchupInfo(inst, now, reminder, today) {
+  if (!inst || !(now instanceof Date) || Number.isNaN(now.getTime())) return null;
+  if (inst.kind === 'annual' || inst.kind === 'healthSummary') return null;
+  if (!inst.finalDate || !inst.time) return null;
+  const day = today || localToday(now);
+  const scheduledAt = `${inst.finalDate} ${inst.time}`;
+  if (inst.finalDate < day) {
+    return { kind: 'crossday', scheduledAt, overdueDays: diffDays(day, inst.finalDate) };
+  }
+  if (inst.finalDate > day) return null;
+  const planned = localDateTime(inst.finalDate, inst.time);
+  const lateMinutes = Math.floor((now.getTime() - planned.getTime()) / 60000);
+  if (lateMinutes <= 0) return null;
+  const createdRaw = reminder && reminder.createdAt ? reminder.createdAt : null;
+  const createdMs = createdRaw ? new Date(createdRaw).getTime() : NaN;
+  if (Number.isFinite(createdMs) && createdMs > planned.getTime()) {
+    return { kind: 'created-late', scheduledAt, lateMinutes };
+  }
+  if (lateMinutes >= CATCHUP_LATE_MINUTES) {
+    return { kind: 'late', scheduledAt, lateMinutes };
+  }
+  return null;
+}
+
+// 对到点实例原地打补发标记（reminder 缺省时无 createdAt 可判，退回 60 分钟阈值）
+export function tagCatchup(instances, reminders, now, today) {
+  const list = Array.isArray(instances) ? instances : [];
+  const remMap = new Map();
+  for (const r of reminders || []) {
+    if (r && r.id) remMap.set(r.id, r);
+  }
+  const day = today || (now instanceof Date ? localToday(now) : null);
+  for (const inst of list) {
+    if (!inst) continue;
+    const reminder = remMap.get(inst.reminderId) || null;
+    const info = catchupInfo(inst, now, reminder, day);
+    if (info) inst.catchup = info;
+    else if (Object.prototype.hasOwnProperty.call(inst, 'catchup')) delete inst.catchup;
+  }
+  return list;
+}
+
 // 批次 C35：describeHit / describeInstance 的英文兜底 —— 避让原因（fromDesc）中文转英文
 function fromDescEn(desc) {
   const s = String(desc || '');
@@ -1041,6 +1087,7 @@ export function describeInstance(inst, lang = 'zh') {
   }
   if (inst.kind === 'healthSummary') return en ? 'Weekly health summary' : '本周健康执行情况汇总';
   if (inst.kind === 'health') {
+    // 批次 C37：health 分支各 return 统一走 appendCatchupSuffix
     const cad = inst.cadence || {};
     const daysIn = Array.isArray(cad.weekDays)
       ? cad.weekDays.map((n) => Math.trunc(Number(n))).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
@@ -1057,7 +1104,11 @@ export function describeInstance(inst, lang = 'zh') {
     const nowTime = inst.time || '';
     if (cad.mode === 'weeklyQuota') {
       const time = isValidTime(cad.time) ? cad.time : '09:00';
-      return en ? `Health reminder: ${dayLabel} ${time} (this time ${nowTime})` : `健康提醒：${dayLabel} ${time}（本次 ${nowTime}）`;
+      return appendCatchupSuffix(
+        en ? `Health reminder: ${dayLabel} ${time} (this time ${nowTime})` : `健康提醒：${dayLabel} ${time}（本次 ${nowTime}）`,
+        inst,
+        en,
+      );
     }
     const startTime = isValidTime(cad.startTime) ? cad.startTime : '';
     const endTime = isValidTime(cad.endTime) ? cad.endTime : '';
@@ -1068,7 +1119,11 @@ export function describeInstance(inst, lang = 'zh') {
           ? ` ${startTime}–${endTime} every ${Number.isFinite(step) && step > 0 ? step : 1} min`
           : ` ${startTime}–${endTime} 每 ${Number.isFinite(step) && step > 0 ? step : 1} 分钟`
         : '';
-    return en ? `Health reminder: ${dayLabel}${range} (this time ${nowTime})` : `健康提醒：${dayLabel}${range}（本次 ${nowTime}）`;
+    return appendCatchupSuffix(
+      en ? `Health reminder: ${dayLabel}${range} (this time ${nowTime})` : `健康提醒：${dayLabel}${range}（本次 ${nowTime}）`,
+      inst,
+      en,
+    );
   }
   const texts = [];
   const adj = inst.dueAdjustment;
@@ -1099,7 +1154,17 @@ export function describeInstance(inst, lang = 'zh') {
     );
   }
   for (const h of inst.hits || []) texts.push(describeHit(h, inst, lang));
-  return Array.from(new Set(texts)).join(en ? '; ' : '；');
+  return appendCatchupSuffix(Array.from(new Set(texts)).join(en ? '; ' : '；'), inst, en);
+}
+
+// 批次 C37：描述末尾追加补发标注；无 inst.catchup.scheduledAt 时原样返回（逐字节不变）
+function appendCatchupSuffix(text, inst, en) {
+  const cu = inst && inst.catchup;
+  const scheduledAt = cu && cu.scheduledAt;
+  if (!scheduledAt) return text;
+  const suffix = en ? `catch-up: originally scheduled for ${scheduledAt}` : `补发：原定 ${scheduledAt}`;
+  if (!text) return suffix;
+  return `${text}${en ? '; ' : '；'}${suffix}`;
 }
 
 // 批次 C35：把告警对象的 message 换成英文版（默认 en）；zh 原样返回
@@ -1623,7 +1688,7 @@ export function renderReminderNote(reminder, inst, table) {
  * @param {number} o.catchupDays   跨天补发窗口
  * @param {object} o.deliveries    { records: [...] }
  * @param {string} [o.channel]     通道标识，默认 'default'；去重键按通道隔离
- * @returns {Array<{key,kind,reminderId,inst,description}>}
+ * @returns {Array<{key,kind,reminderId,inst,description,catchup}>} catchup 为补发信息（无则 null，批次 C37）
  */
 export function collectDueReminders({
   reminders = [],
@@ -1653,6 +1718,8 @@ export function collectDueReminders({
     const tb = localDateTime(b.finalDate, b.time).getTime();
     return ta - tb;
   });
+  // 批次 C37：到点实例打补发标记（description 随之后缀一起带出）
+  tagCatchup(due, reminders, now, today || localToday(now));
   const records = Array.isArray(deliveries?.records) ? deliveries.records : [];
   const sent = new Set(records.filter((r) => r && r.status === 'sent').map((r) => r.key));
   const out = [];
@@ -1666,6 +1733,7 @@ export function collectDueReminders({
       reminderId: inst.reminderId,
       inst,
       description: describeInstance(inst),
+      catchup: inst.catchup || null,
     });
   }
   return out;

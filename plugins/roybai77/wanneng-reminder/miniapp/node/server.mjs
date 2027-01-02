@@ -1116,7 +1116,7 @@ const MCP_TOOL_DEFINITIONS = [
   {
     name: 'list_due_reminders',
     description:
-      '取当前到点、且在本通道尚未发送的提醒，返回可直接发送的成稿正文 body 与回复约定 replyHint。agent 按语言规则用回复语言转述给用户：body 里的系统生成文案已按英文兜底，可按用户语言翻译；提醒名、备注、照片名等用户录入的内容必须保持原文，不要翻译；不要凭空增删或改写事实内容。取到的每一项在送达后必须调用 ack_delivery 确认。body 里的备注已按提醒的数据表格渲染（[列名] 占位符与 {算式} 都已算好；设了「按路径实时读取」的提醒读的是当前磁盘文件，读取失败会带提示并回退快照）。includeHealth=false 时不返回单条健康提醒到点项；每周日的「本周健康执行情况汇总」是全局汇总，不受 includeHealth 影响。到点的常规提醒若提醒点晚于避让后的到期日，该项会带 warning: true 与 warnings（结构化告警，不写入正文 body），送达时请一并向用户提示。',
+      '取当前到点、且在本通道尚未发送的提醒，返回可直接发送的成稿正文 body 与回复约定 replyHint。agent 按语言规则用回复语言转述给用户：body 里的系统生成文案已按英文兜底，可按用户语言翻译；提醒名、备注、照片名等用户录入的内容必须保持原文，不要翻译；不要凭空增删或改写事实内容。取到的每一项在送达后必须调用 ack_delivery 确认。body 里的备注已按提醒的数据表格渲染（[列名] 占位符与 {算式} 都已算好；设了「按路径实时读取」的提醒读的是当前磁盘文件，读取失败会带提示并回退快照）。includeHealth=false 时不返回单条健康提醒到点项；每周日的「本周健康执行情况汇总」是全局汇总，不受 includeHealth 影响。到点的常规提醒若提醒点晚于避让后的到期日，该项会带 warning: true 与 warnings（结构化告警，不写入正文 body），送达时请一并向用户提示。健康提醒项（reminder.type=health）的正文含打卡提示行（Check-in: ...），其 replyHint 要求用户回复表示完成时调用 check_in 记一次（healthId 用该项的 reminderId）；到点项若属于补发（跨天补发窗口内，或计划时刻早于该提醒的创建时间 / 已过点 60 分钟以上），Reminder 行会带「补发：原定 …」标注，item 上同时带 catchup: true、catchupKind 与 scheduledAt。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1138,7 +1138,7 @@ const MCP_TOOL_DEFINITIONS = [
   {
     name: 'check_in',
     description:
-      '为某个健康提醒记录一次打卡。当用户表示完成了某个健康行为（喝水、跑步、站立、快走等）时调用。进度按该提醒自己的配额口径统计：quota.period=day 时是「今日 x/y」，quota.period=week 时是「本周 x/y」；streak 是连续达标自然日。返回的 praiseText 是表扬文案，请把它原样转述给用户。注意 progress.week.target 在配额周期为 day 时是「日目标 × 7」的换算值，不是配置值。撤销打卡：当用户说记错了、要撤销打卡时，传 undo:true 撤销该健康提醒最近一条打卡（或传 checkinId 撤销指定的那一条记录），撤销模式不新增打卡，返回撤销结果与更新后的进度，此时 praiseText 是「已撤销…」文案，请原样转述。',
+      '为某个健康提醒记录一次打卡。当用户表示完成了某个健康行为（喝水、跑步、站立、快走等）时调用。用户回复某条健康提醒表示已完成（如「Done」「已完成」「打卡」）或说出完成次数时，也应调用本工具记录一次打卡。进度按该提醒自己的配额口径统计：quota.period=day 时是「今日 x/y」，quota.period=week 时是「本周 x/y」；streak 是连续达标自然日。返回的 praiseText 是表扬文案，请把它原样转述给用户。注意 progress.week.target 在配额周期为 day 时是「日目标 × 7」的换算值，不是配置值。撤销打卡：当用户说记错了、要撤销打卡时，传 undo:true 撤销该健康提醒最近一条打卡（或传 checkinId 撤销指定的那一条记录），撤销模式不新增打卡，返回撤销结果与更新后的进度，此时 praiseText 是「已撤销…」文案，请原样转述。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3689,9 +3689,14 @@ export async function start(context) {
         continue;
       }
       const isAnnual = d.kind === 'annual';
+      const isHealth = reminder?.type === 'health';
       // 批次 C17：年度节假日提醒的回复引导 —— 引导 agent 主动询问用户是否要联网搜索官方公告并代为录入
       const annualReplyHint = isAnnual
         ? `${d.inst && d.inst.targetYear ? `Ask the user to fill in the ${d.inst.targetYear} holiday schedule` : "Ask the user to fill in next year's holiday schedule"}; you may first ask where the user lives (country/region; skip if the user already said), then ask whether you should search online for the official holiday schedule published for that country/region${d.inst && d.inst.targetYear ? ` for ${d.inst.targetYear}` : ''} (for mainland China, the notice published by the General Office of the State Council) and enter it for the user (search and enter only after the user agrees; never guess or fill in dates on your own).`
+        : '';
+      // 批次 C37：健康提醒的回复引导 —— 用户表示完成时调用 check_in（不走 complete_reminder）
+      const healthReplyHint = isHealth
+        ? 'This is a health habit reminder with a check-in prompt. When the user replies that they did it (e.g. "Done", "Check in", "打卡") or mentions how many times, call check_in with healthId = this item\'s reminderId (count = the number the user mentioned, default 1; pass note if the user adds one) and relay the returned praiseText to the user as-is. When the user replies that they did not do it, call complete_reminder with done=false. Do not use complete_reminder for a "Done" reply on a health reminder.'
         : '';
       const title = reminder?.name || (isAnnual ? `Please provide the ${d.inst.targetYear} holiday schedule` : d.reminderId);
       const lines = [`**${title}**`];
@@ -3708,6 +3713,8 @@ export async function start(context) {
       // 批次 C35：MCP 正文里的提醒说明用英文版（由 inst 现算，不依赖 collectDueReminders 的中文 description）
       const descEn = !isAnnual ? engine.describeInstance(d.inst, 'en') : '';
       if (descEn) lines.push(`Reminder: ${descEn}`);
+      // 批次 C37：健康提醒项正文追加打卡提示行（英文兜底）
+      if (isHealth) lines.push('Check-in: reply "check in" (or say you did it) to record this one.');
       // 记录 #13/#14：备注按数据表格渲染（[列名] 占位符、{算式} 已算好；实时数据源读当前磁盘文件）
       const note = await renderNoteForInstance(reminder, d.inst);
       if (note) lines.push(`Note: ${note.length > 4000 ? note.slice(0, 4000) + '… (truncated)' : note}`);
@@ -3717,7 +3724,11 @@ export async function start(context) {
         reminderId: d.reminderId,
         title,
         body: lines.join('\n'),
-        replyHint: isAnnual ? annualReplyHint : 'Reply "Done" or "Not done" to confirm the result of this reminder.',
+        replyHint: isAnnual
+          ? annualReplyHint
+          : isHealth
+            ? healthReplyHint
+            : 'Reply "Done" or "Not done" to confirm the result of this reminder.',
       };
       // 记录 #9：提醒点晚于避让后到期日 → 结构化告警字段（不污染正文 body）
       const instWarnings = Array.isArray(d.inst?.warnings) ? d.inst.warnings : [];
@@ -3725,6 +3736,13 @@ export async function start(context) {
       if (warnList.length) {
         item.warning = true;
         item.warnings = engine.localizeWarnings(warnList);
+      }
+      // 批次 C37：补发（catch-up）结构化字段（不写进正文 body）
+      const cu = d.inst?.catchup || d.catchup || null;
+      if (cu) {
+        item.catchup = true;
+        item.catchupKind = cu.kind;
+        item.scheduledAt = cu.scheduledAt;
       }
       items.push(item);
     }

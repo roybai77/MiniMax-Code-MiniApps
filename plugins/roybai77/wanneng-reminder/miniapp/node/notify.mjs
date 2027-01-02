@@ -216,6 +216,8 @@ export async function runNotifier(opts = {}) {
       const tb = engine.localDateTime(b.finalDate, b.time).getTime();
       return ta - tb;
     });
+    // 批次 C37：到点实例打补发标记（describeInstance 描述随之带「补发：原定 …」）
+    engine.tagCatchup(due, reminders, now, today);
     summary.due = due.length;
 
     const remMap = new Map(reminders.map((r) => [r.id, r]));
